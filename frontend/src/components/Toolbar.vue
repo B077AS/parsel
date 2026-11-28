@@ -14,6 +14,7 @@ import {
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuRoot, DropdownMenuTrigger } from 'reka-ui';
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { Preference } from '../api';
+import { closeQuestion } from '../closing';
 import { compose, openCompose } from '../compose';
 import { openMoveTo } from '../folders';
 import { accountLabel, currentAccount, mail, selectAccount, switcherAccounts, syncNow, syncSummary } from '../mail';
@@ -61,7 +62,7 @@ const syncTitle = computed(() => (demo ? 'Parsel is showing invented mail' : (sy
 
 function onKey(event: KeyboardEvent): void {
   const target = event.target as HTMLElement;
-  if (ui.addAccount || event.ctrlKey || event.metaKey || event.altKey || target.closest('input, textarea, [contenteditable]')) return;
+  if (closeQuestion.open || ui.addAccount || event.ctrlKey || event.metaKey || event.altKey || target.closest('input, textarea, [contenteditable]')) return;
   if (event.key === '/') {
     event.preventDefault();
     ui.screen = 'mail';

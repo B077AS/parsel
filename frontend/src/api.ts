@@ -175,6 +175,13 @@ export interface ThemeRequest {
   onAccent: string;
 }
 
+/** The `window.closeRequested` event: the window is asked to close (or Parsel to quit). */
+export interface CloseRequest {
+  id: number;
+  /** How many other windows hold a message that was not sent and would close with this one. */
+  unsentElsewhere: number;
+}
+
 export const api = {
   info: () => call<AppInfo>('app.info'),
   /** Opens a link in the system browser (or mail program). Only http, https and mailto; rejects with a sentence otherwise. */
@@ -212,6 +219,16 @@ export const api = {
   /** Same as `reply`, but with Reply-To and Cc read from the server (slow: opens a connection). */
   replyRecipients: (id: string, mode: ReplyMode) => call<Prefill>('mail.replyRecipients', { id, mode }),
 
+  /** The first call of a page; `reloaded` when it replaces an earlier one (after a crash or a reload). */
+  attach: () => call<{ reloaded: boolean }>('window.attach'),
+  /** The reply to `window.closeRequested`: the question arrived, and whether the user is going to be asked. */
+  closeAsked: (id: number, asking: boolean) => call<{ ok: boolean }>('window.closeAsked', { id, asking }),
+  /** Whether the window may close. */
+  closeAnswer: (id: number, close: boolean) => call<{ ok: boolean }>('window.closeAnswer', { id, close }),
+  /** A pop-out window says whether it holds a message that was not sent, so quitting can ask about it. */
+  setUnsent: (unsent: boolean) => call<{ ok: boolean }>('window.unsent', { unsent }),
+  /** Main window only: messages Java holds that no window shows, to be returned to the composer. */
+  orphanDrafts: () => call<{ tokens: string[] }>('compose.orphans'),
   /** Tells Java the page has its content on screen, so the (initially hidden) window can be shown. */
   windowReady: () => call<{ ok: boolean }>('window.ready'),
   /** Leaves a message being written with Java so another window can pick it up; returns the token that window is opened with. */

@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The launcher window: a small frameless Jolt window whose page ({@code launcher.html}) draws a letter that is written while the
@@ -40,6 +41,9 @@ final class LauncherApp implements UpdateManager.Listener {
     private final Application app;
     private final boolean demo;
     private WebWindow window;
+    private final AtomicBoolean started = new AtomicBoolean();
+    /** The latest message of each type, oldest first: enough to draw the same state again on a page that was reloaded. */
+    private final Map<String, String> latest = new LinkedHashMap<>();
     /** The last whole percent shown on the taskbar, so a fast download does not call the shell for every chunk. */
     private int taskbarPercent = -1;
     private double lastFraction;
@@ -89,6 +93,14 @@ final class LauncherApp implements UpdateManager.Listener {
         boot.put("onAccentDark", accent[3]);
         window.addInitScript("window.__LAUNCHER__ = " + GSON.toJson(boot) + ";");
         window.onMessage(this::fromPage);
+        // A page that crashes is loaded again and told where things stand (see ready); the update itself never stops.
+        window.setReloadOnCrash(true);
+        window.onCrash(event -> LOG.log(System.Logger.Level.WARNING, "The page crashed: " + event.reason() + " (reloading: " + event.reloading() + ")"));
+        window.onLoadFailed(failure -> {
+            LOG.log(System.Logger.Level.ERROR, "The page failed to load: " + failure);
+            window.show();
+            startFlowOnce(); // Parsel must start even with nothing to show
+        });
         window.loadHtml(new String(readResource("/launcher.html"), StandardCharsets.UTF_8));
 
         Thread.ofVirtual().start(() -> {
@@ -108,12 +120,23 @@ final class LauncherApp implements UpdateManager.Listener {
             case "ready" -> {
                 LOG.log(System.Logger.Level.DEBUG, "Page ready " + (System.currentTimeMillis() - Boot.STARTED) + " ms after the JVM started");
                 window.show();
-                startFlow();
+                if (!startFlowOnce()) {
+                    replay();
+                }
             }
             case "retry" -> startFlow();
             case "quit" -> app.dispatch(app::quit);
             default -> LOG.log(System.Logger.Level.DEBUG, "Ignored a message from the page: " + message);
         }
+    }
+
+    /** Starts the update unless it already was; false when it was, which means the page has been loaded again. */
+    private boolean startFlowOnce() {
+        if (!started.compareAndSet(false, true)) {
+            return false;
+        }
+        startFlow();
+        return true;
     }
 
     private void startFlow() {
@@ -172,10 +195,17 @@ final class LauncherApp implements UpdateManager.Listener {
         app.dispatch(app::quit);
     }
 
-    private void send(String type, Map<String, ?> fields) {
+    private synchronized void send(String type, Map<String, ?> fields) {
         JsonObject o = GSON.toJsonTree(fields).getAsJsonObject();
         o.addProperty("type", type);
-        window.postMessage(o.toString());
+        String message = o.toString();
+        latest.remove(type);
+        latest.put(type, message);
+        window.postMessage(message);
+    }
+
+    private synchronized void replay() {
+        latest.values().forEach(window::postMessage);
     }
 
     private static byte[] readResource(String name) {

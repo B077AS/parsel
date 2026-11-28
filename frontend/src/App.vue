@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, watch } from 'vue';
 import { api } from './api';
 import AddAccount from './components/AddAccount.vue';
+import CloseDialog from './components/CloseDialog.vue';
 import Compose from './components/Compose.vue';
 import FolderDialog from './components/FolderDialog.vue';
 import MessageList from './components/MessageList.vue';
@@ -13,6 +14,7 @@ import TextMenu from './components/TextMenu.vue';
 import Toast from './components/Toast.vue';
 import Toolbar from './components/Toolbar.vue';
 import VaultGate from './components/VaultGate.vue';
+import { initClosing } from './closing';
 import { compose, currentDraft, openCompose, restoreDraft, returnDraft } from './compose';
 import { onEvent, errorText } from './jolt';
 import { initMail, initPopout, mail, moveState, openMessage } from './mail';
@@ -62,6 +64,9 @@ function startKeepingDraft(token: string): void {
 
 onMounted(async () => {
   onEvent<{ token: string }>('compose.returned', (e) => void returnDraft(e.token));
+  initClosing();
+  // Before anything else: Java forgets what it held for an earlier page of this window (before a crash or a reload).
+  const reloaded = await api.attach().then((r) => r.reloaded).catch(() => false);
   if (composeToken) {
     await refreshVault();
     try {
@@ -99,6 +104,9 @@ onMounted(async () => {
   await initMail();
   // First run: nothing to show until an account exists.
   if (!demo && mail.accounts.length === 0) ui.addAccount = true;
+  if (reloaded) showToast('The window was reloaded', 'Anything typed here and not sent is gone.', true);
+  // Messages from windows of their own that were closed while this page was away.
+  for (const token of await api.orphanDrafts().then((r) => r.tokens).catch(() => [])) await returnDraft(token);
   // The window starts hidden: show it once the content is rendered. A short timeout rather than requestAnimationFrame,
   // because a hidden web view runs no animation frames.
   await nextTick();
@@ -143,6 +151,7 @@ const showToolbar = computed(() => mail.accounts.length > 0 && (!ui.addAccount |
     <Toast />
     <TextMenu />
     <FolderDialog />
+    <CloseDialog />
   </div>
 </template>
 

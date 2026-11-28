@@ -22,33 +22,43 @@ import java.util.function.BiConsumer;
 final class TrayController {
 
     private final Application app;
-    private final WebWindow window;
     private final SettingsStore settings;
     private final Runnable checkMail;
     private final boolean canCompose;
     private final BiConsumer<String, Object> pageEvent;
+    private final Runnable quit;
 
     private byte[] icon;
     private Tray tray; // UI thread only
+    private volatile WebWindow window; // the main window; another one if the web view was lost
 
     /**
      * @param checkMail   runs a sync of all accounts, or {@code null} when there is nothing to sync (demo)
      * @param canCompose  whether the menu offers "New message"
-     * @param pageEvent   pushes an event to the page ({@code rpc.emit})
+     * @param pageEvent   pushes an event to the main window's page ({@code rpc.emit})
+     * @param quit        the menu's "Quit Parsel": asks about unsent messages, then quits; runs on the UI thread
      */
-    TrayController(Application app, WebWindow window, SettingsStore settings, byte[] icon,
-                   Runnable checkMail, boolean canCompose, BiConsumer<String, Object> pageEvent) {
+    TrayController(Application app, SettingsStore settings, byte[] icon,
+                   Runnable checkMail, boolean canCompose, BiConsumer<String, Object> pageEvent, Runnable quit) {
         this.app = app;
-        this.window = window;
         this.settings = settings;
         this.icon = icon;
         this.checkMail = checkMail;
         this.canCompose = canCompose;
         this.pageEvent = pageEvent;
+        this.quit = quit;
     }
 
     boolean isSupported() {
         return app.isTraySupported();
+    }
+
+    /** The main window, whose close button the option changes. Call on the UI thread, before {@link #start}. */
+    void attach(WebWindow mainWindow) {
+        window = mainWindow;
+        if (tray != null) {
+            window.setCloseBehavior(CloseBehavior.HIDE);
+        }
     }
 
     /** Applies the saved choice at startup. Call on the UI thread. A desktop with no tray just keeps the normal close button. */
@@ -136,7 +146,7 @@ final class TrayController {
         }));
         items.add(TrayMenu.check("Keep running in the tray", true, on -> app.dispatch(() -> change(on))));
         items.add(TrayMenu.separator());
-        items.add(TrayMenu.action("Quit Parsel", app::quit));
+        items.add(TrayMenu.action("Quit Parsel", quit));
         return new TrayMenu(items);
     }
 }

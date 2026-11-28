@@ -75,6 +75,7 @@ public final class SettingsStore {
 
     private final Path file;
     private Settings current;
+    private Runnable onChange = () -> {};
 
     public SettingsStore(Path file) {
         this.file = file;
@@ -85,7 +86,13 @@ public final class SettingsStore {
         return current;
     }
 
+    /** Called, on the saving thread, after settings that differ from the ones before have been saved. There is one listener. */
+    public synchronized void onChange(Runnable listener) {
+        this.onChange = listener;
+    }
+
     public synchronized void save(Settings settings) {
+        boolean changed = !settings.equals(current);
         current = settings;
         try {
             Files.createDirectories(file.toAbsolutePath().getParent());
@@ -94,6 +101,9 @@ public final class SettingsStore {
             Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             throw new UncheckedIOException("Could not save settings to " + file, e);
+        }
+        if (changed) {
+            onChange.run();
         }
     }
 
