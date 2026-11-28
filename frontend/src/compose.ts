@@ -106,6 +106,7 @@ export async function popOutCompose(): Promise<void> {
  * written here already, the returned one waits and comes back as soon as that one is sent or discarded.
  */
 const waiting: string[] = [];
+export const waitingDrafts = (): number => waiting.length;
 export async function returnDraft(token: string): Promise<void> {
   if (compose.open) {
     waiting.push(token);

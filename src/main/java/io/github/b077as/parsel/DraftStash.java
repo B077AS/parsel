@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import io.github.b077as.parsel.account.UserFacingException;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -53,6 +54,11 @@ final class DraftStash {
 
     synchronized boolean has(String token) {
         return TOKEN.matcher(token).matches() && drafts.containsKey(token);
+    }
+
+    /** The tokens of every draft held, oldest first. */
+    synchronized List<String> tokens() {
+        return List.copyOf(drafts.keySet());
     }
 
     /** The draft behind the token, which is then forgotten. */
