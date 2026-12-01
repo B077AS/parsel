@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { errorText } from '../jolt';
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { accentByKey } from '../accents';
 import { api } from '../api';
-import { scheme } from '../theme';
+import { scheme, theme } from '../theme';
 import { showToast } from '../ui';
 
 // Email HTML is untrusted. It is shown in a frame with no scripts, and a CSP that blocks everything except inline styles
@@ -14,21 +15,41 @@ const props = defineProps<{ html: string; loadImages: boolean }>();
 const frame = ref<HTMLIFrameElement | null>(null);
 const height = ref(120);
 
+// Values of a colour or background that change nothing.
+const NO_COLOUR = new Set(['', 'none', 'transparent', 'inherit', 'initial', 'unset', 'revert', 'currentcolor', 'rgba(0, 0, 0, 0)']);
+
+/** Whether the message sets a text colour or a background anywhere. */
+function bringsColours(html: string): boolean {
+  const parsed = new DOMParser().parseFromString(html, 'text/html'); // an inert document: nothing in it loads or runs
+  if (parsed.querySelector('[bgcolor], font[color]')) return true;
+  return [...parsed.querySelectorAll<HTMLElement>('[style]')].some(({ style }) =>
+    [style.color, style.backgroundColor, style.backgroundImage].some((value) => !NO_COLOUR.has(value.toLowerCase())),
+  );
+}
+
+// Mail with colours of its own is written for a white page with dark text, and often sets only one of the two (a white box,
+// say). With a dark theme's light text that is unreadable, so in dark mode such a message gets a light page. Mail without
+// colours, plain text included, follows the theme.
+const coloured = computed(() => bringsColours(props.html));
+const paper = computed(() => scheme.value === 'dark' && coloured.value);
+
 const srcdoc = computed(() => {
   // Read the colours from the page so the message matches the current theme. `scheme` makes this recompute on a theme change.
-  void scheme.value;
+  const light = paper.value || scheme.value === 'light';
   const css = getComputedStyle(document.documentElement);
-  const text = css.getPropertyValue('--text').trim();
-  const muted = css.getPropertyValue('--text-2').trim();
-  const border = css.getPropertyValue('--border-strong').trim();
-  const accent = css.getPropertyValue('--accent').trim();
-  const bg = css.getPropertyValue('--bg').trim();
+  const colour = (themed: string, onPaper: string): string => css.getPropertyValue(paper.value ? onPaper : themed).trim();
+  const text = colour('--text', '--paper-text');
+  const muted = colour('--text-2', '--paper-text-2');
+  const border = colour('--border-strong', '--paper-border');
+  const bg = colour('--bg', '--paper');
+  const accent = paper.value ? accentByKey(theme.accent).light : css.getPropertyValue('--accent').trim();
+  const page = paper.value ? `padding: 16px 18px; background: ${bg};` : 'background: transparent;';
   const imageSources = props.loadImages ? 'https: data:' : 'data:';
   return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${imageSources}">
 <style>
-  html { color-scheme: ${scheme.value}; }
-  body { margin: 0; font: 14.5px/1.6 system-ui, 'Segoe UI', 'Noto Sans', sans-serif; color: ${text}; background: transparent; overflow-wrap: anywhere; }
+  html { color-scheme: ${light ? 'light' : 'dark'}; }
+  body { margin: 0; ${page} font: 14.5px/1.6 system-ui, 'Segoe UI', 'Noto Sans', sans-serif; color: ${text}; overflow-wrap: anywhere; }
   ::selection { background: color-mix(in srgb, ${accent} 18%, ${bg}); }
   p { margin: 0 0 14px; }
   a { color: ${accent}; }
@@ -74,7 +95,7 @@ watch(srcdoc, () => nextTick(fit));
 </script>
 
 <template>
-  <iframe ref="frame" class="body" sandbox="allow-same-origin" :srcdoc="srcdoc" :style="{ height: height + 'px' }" title="Message" @load="watchSize"></iframe>
+  <iframe ref="frame" class="body" :class="{ paper }" sandbox="allow-same-origin" :srcdoc="srcdoc" :style="{ height: height + 'px' }" title="Message" @load="watchSize"></iframe>
 </template>
 
 <style scoped>
@@ -83,5 +104,8 @@ watch(srcdoc, () => nextTick(fit));
   width: 100%;
   border: 0;
   background: transparent;
+}
+.body.paper {
+  border-radius: var(--radius-lg);
 }
 </style>
