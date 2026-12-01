@@ -65,7 +65,7 @@ function startKeepingDraft(token: string): void {
 onMounted(async () => {
   onEvent<{ token: string }>('compose.returned', (e) => void returnDraft(e.token));
   initClosing();
-  // Before anything else: Java forgets what it held for an earlier page of this window (before a crash or a reload).
+  // Whether this page follows an earlier one of this window (before a crash or a reload): what was typed there is gone.
   const reloaded = await api.attach().then((r) => r.reloaded).catch(() => false);
   if (composeToken) {
     await refreshVault();

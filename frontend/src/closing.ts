@@ -1,12 +1,12 @@
 import { reactive, watch } from 'vue';
-import { api, type CloseRequest } from './api';
+import { api } from './api';
 import { compose, composeDirty, waitingDrafts } from './compose';
-import { onEvent } from './jolt';
+import { onCloseRequest, type CloseRequest } from './jolt';
 import { moveState } from './mail';
 import { composeToken, popout, showToast } from './ui';
 
 // Closing a window, or quitting: asks before a message that was not sent is lost, and lets moves that are still on their way
-// to the server finish first. Java holds the window open until it hears the answer (see PageLifecycle).
+// to the server finish first. Java holds the window open until it hears the answer (Jolt's `askPageToClose`).
 
 /** The question on screen (CloseDialog.vue). */
 export const closeQuestion = reactive({
@@ -59,12 +59,14 @@ function movesFinished(): Promise<void> {
   });
 }
 
-async function onCloseRequested({ id, unsentElsewhere }: CloseRequest): Promise<void> {
-  const lines = losses(unsentElsewhere);
-  let close = false;
-  try {
-    await api.closeAsked(id, lines.length > 0);
-    close = lines.length === 0 || (await new Promise<boolean>((resolve) => {
+/** Whether the window may close. */
+async function mayClose(request: CloseRequest): Promise<boolean> {
+  // Other windows close with the main one only.
+  const elsewhere = popout || composeToken ? 0 : await api.unsentElsewhere().then((r) => r.count).catch(() => 0);
+  const lines = losses(elsewhere);
+  if (lines.length > 0) {
+    request.bringToFront();
+    const confirmed = await new Promise<boolean>((resolve) => {
       Object.assign(closeQuestion, {
         open: true,
         title: popout ? 'Close this window?' : 'Quit Parsel?',
@@ -72,16 +74,16 @@ async function onCloseRequested({ id, unsentElsewhere }: CloseRequest): Promise<
         action: popout ? 'Close' : 'Quit',
         resolve,
       });
-    }));
-    if (close) await movesFinished();
-  } finally {
-    await api.closeAnswer(id, close).catch((e) => console.warn('Could not answer the close request:', e));
+    });
+    if (!confirmed) return false;
   }
+  await movesFinished();
+  return true;
 }
 
-/** Starts listening for close requests; a window other than the main one also tells Java whether it holds an unsent message. */
+/** Starts answering close questions; a window other than the main one also tells Java whether it holds an unsent message. */
 export function initClosing(): void {
-  onEvent<CloseRequest>('window.closeRequested', (request) => void onCloseRequested(request));
+  onCloseRequest(mayClose);
   if (popout || composeToken) {
     watch(holdsMessage, (unsent) => api.setUnsent(unsent).catch(() => {}));
   }

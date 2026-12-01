@@ -10,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AppSecurityTest {
 
-    /** The policy is made by editing Jolt's default text: fail if that text ever changes shape. */
+    /** The policy is Jolt's default with one source added: fail if a Jolt release changes what Parsel relies on. */
     @Test
     void thePageRunsOnlyItsOwnScriptsAndMayShowRemoteImages() {
         SecurityPolicy policy = App.security(false);
@@ -20,6 +20,7 @@ class AppSecurityTest {
         assertTrue(csp.contains("script-src 'self' 'wasm-unsafe-eval'"), csp);
         // jolt.openWindow runs over a channel: without this source no pop-out window opens
         assertTrue(csp.contains("connect-src 'self' data: blob: ws://127.0.0.1:*;"), csp);
+        assertEquals(SecurityPolicy.DEFAULT_HTML_CSP, policy.htmlContentSecurityPolicy());
         assertTrue(policy.blockDownloads());
         assertEquals(Set.of(), policy.trustedOrigins());
     }
