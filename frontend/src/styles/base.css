@@ -35,6 +35,18 @@ textarea,
   user-select: text;
 }
 
+/* The native title bar is painted in the toolbar's colour (theme.ts), so a hairline marks where the page begins. It is fixed above
+   everything, so every window has it and no overlay or dialog backdrop covers it. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: 1px;
+  background: var(--border);
+  z-index: 100;
+  pointer-events: none;
+}
+
 button {
   font: inherit;
   color: inherit;

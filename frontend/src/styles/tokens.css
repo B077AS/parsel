@@ -24,6 +24,12 @@
   --on-accent: #ffffff;
   --accent-tint: color-mix(in srgb, var(--accent) 11%, var(--bg));
   --accent-tint-strong: color-mix(in srgb, var(--accent) 18%, var(--bg));
+
+  /* The light page that mail with colours of its own is shown on in dark mode (MessageBody.vue): the same in both themes. */
+  --paper: #ffffff;
+  --paper-text: #1c1c1a;
+  --paper-text-2: #55554f;
+  --paper-border: #cfcfca;
 }
 
 :root[data-theme='dark'] {
