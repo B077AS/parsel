@@ -1,7 +1,8 @@
 // The typed bridge to the Java side. This is the only file that knows about window.jolt.
 //
-// Jolt (0.5.0) injects `window.jolt` into every page it shows, with request/response (`call`) and pushed events (`onEvent`) built in.
-// The handlers are registered in Java (Handlers.java, App.java); `api.ts` has one typed function per handler.
+// Jolt (0.5.2) injects `window.jolt` into every page it shows, with request/response (`call`), pushed events (`onEvent`) and the
+// close question (`onCloseRequest`) built in. The handlers are registered in Java (Handlers.java, App.java); `api.ts` has one typed
+// function per handler.
 
 /** What a failed call rejects with: Jolt's `JoltRpcError`, an Error that also carries the code Java chose (see ParselRpc.java). */
 export interface RpcError extends Error {
@@ -12,12 +13,20 @@ export interface RpcError extends Error {
   data: unknown;
 }
 
+/** What comes with the question whether the window may close. */
+export interface CloseRequest {
+  /** Shows the window and gives it the focus, because the user is about to be asked something. */
+  bringToFront(): void;
+}
+
 declare global {
   interface Window {
     jolt?: {
       call?<T>(method: string, params?: unknown, options?: { signal?: AbortSignal; timeout?: number; onProgress?: (data: unknown) => void }): Promise<T>;
       /** Returns a function that removes the listener. */
       onEvent?(name: string, callback: (data: unknown) => void): () => void;
+      /** One handler per page. Returns a function that removes it. */
+      onCloseRequest?(handler: (request: CloseRequest) => boolean | Promise<boolean>): () => void;
       /** Asks Java for another window showing an address of this app; false when it refused (see App.java). */
       openWindow?(path: string, options?: { key?: string; title?: string; width?: number; height?: number }): Promise<boolean>;
     };
@@ -38,6 +47,14 @@ export function onEvent<T>(name: string, callback: (data: T) => void): () => voi
   const jolt = window.jolt;
   if (!jolt?.onEvent) return () => {};
   return jolt.onEvent(name, (data) => callback(data as T));
+}
+
+/**
+ * Decides whether this window may close, when Java asks (`WebWindow.askPageToClose`): only `true` closes it, anything else or an
+ * error keeps it open. The handler may take as long as the user needs.
+ */
+export function onCloseRequest(handler: (request: CloseRequest) => Promise<boolean>): void {
+  window.jolt?.onCloseRequest?.(handler);
 }
 
 /** Opens another window on an address of this app. Java decides whether to; resolves false if it refused or cannot. */

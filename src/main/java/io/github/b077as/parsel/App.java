@@ -68,13 +68,16 @@ import java.util.regex.Pattern;
  * {@code -Dparsel.vault=true} keeps passwords in the encrypted vault even where an OS keystore exists. {@code -Dparsel.data=<folder>} uses that folder instead of the real profile. With {@code -Dparsel.demo=true} it shows invented mail and touches no account, database or keystore. With
  * {@code -Dparsel.smoke=true} (which implies demo) it checks that the page rendered, prints the result and exits.
  *
- * <p>A window asks its page before it closes ({@link PageLifecycle}), reloads a page whose process crashed, and the main
- * window is made again when the whole web view is lost. The sync is stopped when the system ends the session.
+ * <p>A window asks its page before it closes ({@link WebWindow#askPageToClose}; the page's half is {@code closing.ts}),
+ * reloads a page whose process crashed, and the main window is made again when the whole web view is lost. The sync is
+ * stopped when the system ends the session.
  */
 public final class App {
 
     private static final System.Logger LOG = System.getLogger(App.class.getName());
     private static final String APP_ID = "com.parsel.app";
+    /** The name of the init script that carries the saved settings into a page (see {@link #bootScript}). */
+    private static final String BOOT_SCRIPT = "parsel.boot";
     private static final String DEV_SERVER = "http://127.0.0.1:5173";
     /** The normal size of the window (what Restore gives after maximizing), and the smallest it can be resized to. */
     private static final int WINDOW_WIDTH = 1280;
@@ -103,8 +106,8 @@ public final class App {
     private final boolean demo;
 
     private final DraftStash drafts = new DraftStash();
-    /** Every open window with the boot script it last got. */
-    private final Map<WebWindow, String> bootScripts = new ConcurrentHashMap<>();
+    /** Every open window: each gets the new boot script when the settings change. */
+    private final Set<WebWindow> windows = ConcurrentHashMap.newKeySet();
     /** Windows holding a message that was written and not sent. */
     private final Set<WebWindow> unsent = ConcurrentHashMap.newKeySet();
     /** Windows a message being written was moved to, with its token. */
@@ -112,7 +115,7 @@ public final class App {
 
     private volatile WebWindow main;
     private volatile Rpc mainRpc;
-    private PageLifecycle mainPage; // UI thread only
+    private boolean quitAsked; // UI thread only
     private AtomicBoolean mainShown; // UI thread only
     private int newWindows; // UI thread only
     private boolean trayAvailable;
@@ -248,23 +251,21 @@ public final class App {
         addBootScript(window);
 
         Rpc rpc = rpcFor(window, dev);
-        PageLifecycle page = new PageLifecycle(rpc::emit, replacement);
         main = window;
         mainRpc = rpc;
-        mainPage = page;
         mainShown = shown;
 
         CompletableFuture<Void> ready = new CompletableFuture<>();
-        registerWindowRpc(window, rpc, page, shown, ready);
-        registerMainRpc(rpc);
+        registerWindowRpc(window, rpc, replacement, shown, ready);
+        registerMainRpc(rpc, window);
         mailWiring.accept(rpc, window);
         // A message in a window of its own: the page asks with jolt.openWindow("/?popout=<id>&folder=<folder>"). Only the main
         // window may ask and only for exactly that address; anything else is refused.
         window.enableOpenWindow(app, this::openPopout);
         tray.attach(window);
         // Asked only when closing would really close: with close to tray on, the button just hides the window.
-        window.onCloseRequest(() -> CloseDecision.when(page.askToClose(unsentElsewhere(window))));
-        watchWindow(window, page, ready);
+        window.onCloseRequest(() -> CloseDecision.when(window.askPageToClose()));
+        watchWindow(window, ready);
 
         if (smoke) {
             // collected from the first moment, so the check can report anything the Content-Security-Policy refused
@@ -282,7 +283,9 @@ public final class App {
     }
 
     /** What only the main window's page can ask. */
-    private void registerMainRpc(Rpc rpc) {
+    private void registerMainRpc(Rpc rpc, WebWindow window) {
+        // Asked by the page while it decides about closing: those windows would close with the main one.
+        rpc.on("window.unsentElsewhere", call -> Map.of("count", unsentElsewhere(window)));
         rpc.on("settings.setCloseToTray", Enabled.class, p -> {
             tray.setEnabled(p.enabled());
             return Handlers.OK;
@@ -326,9 +329,8 @@ public final class App {
         showAnywayLater(popout, shown);
         addBootScript(popout);
         Rpc popoutRpc = rpcFor(popout, dev);
-        PageLifecycle page = new PageLifecycle(popoutRpc::emit, false);
         CompletableFuture<Void> ready = new CompletableFuture<>();
-        registerWindowRpc(popout, popoutRpc, page, shown, ready);
+        registerWindowRpc(popout, popoutRpc, false, shown, ready);
         mailWiring.accept(popoutRpc, popout);
         opener.onClosed(popout::close); // the app is going away: so are the messages open in their own windows
         Matcher composing = COMPOSE_PATH.matcher(request.path());
@@ -349,9 +351,9 @@ public final class App {
             });
         } else {
             // A reply written in a message's own window lives only there, so its page is asked first.
-            popout.onCloseRequest(() -> CloseDecision.when(page.askToClose(0)));
+            popout.onCloseRequest(() -> CloseDecision.when(popout.askPageToClose()));
         }
-        watchWindow(popout, page, ready);
+        watchWindow(popout, ready);
         if (dev) {
             popout.loadUrl(DEV_SERVER + request.path());
         } else {
@@ -363,27 +365,30 @@ public final class App {
     // ------------------------------------------------------------------------------------ every window
 
     /**
-     * Jolt's secure defaults with one change to the Content-Security-Policy. Mail bodies are shown in a {@code srcdoc} frame,
-     * which inherits the page's policy, so remote images must be allowed here or "Load images" could never show them; the
-     * frame's own policy still blocks them until the user asks. (The default's {@code ws://127.0.0.1} source stays: the
-     * pop-out windows talk over a Jolt channel.) The dev server is another origin, so the policy must be told to trust it.
+     * Jolt's secure defaults with one change to the Content-Security-Policy of the app's page. Mail bodies are shown in a
+     * {@code srcdoc} frame, which inherits the page's policy, so remote images must be allowed here or "Load images" could
+     * never show them; the frame's own policy still blocks them until the user asks. (The default's {@code ws://127.0.0.1}
+     * source stays: the pop-out windows talk over a Jolt channel.) The dev server is another origin, so the policy must be
+     * told to trust it.
      */
     static SecurityPolicy security(boolean dev) {
-        SecurityPolicy policy = SecurityPolicy.standard().withAppContentSecurityPolicy(SecurityPolicy.DEFAULT_APP_CSP
-                .replace("img-src 'self' data: blob:", "img-src 'self' data: blob: https:"));
+        SecurityPolicy policy = SecurityPolicy.standard()
+                .withCspSource("img-src", "https:")
+                // that changed both policies; the error page, shown with loadHtml, has no use for remote images
+                .withHtmlContentSecurityPolicy(SecurityPolicy.DEFAULT_HTML_CSP);
         return dev ? policy.withTrustedOrigins(DEV_SERVER) : policy;
     }
 
     /** What happens when a window's page is in trouble. */
-    private void watchWindow(WebWindow window, PageLifecycle page, CompletableFuture<Void> ready) {
+    private void watchWindow(WebWindow window, CompletableFuture<Void> ready) {
         window.onClosed(() -> {
-            bootScripts.remove(window);
+            windows.remove(window);
             unsent.remove(window);
         });
         window.setReloadOnCrash(true);
-        window.onCrash(event -> onCrash(window, page, event));
+        window.onCrash(event -> onCrash(window, event));
         window.onLoadFailed(failure -> {
-            onLoadFailed(window, page, failure);
+            onLoadFailed(window, failure);
             ready.completeExceptionally(new IllegalStateException("The page failed to load: " + failure));
         });
         window.onBlocked(event -> {
@@ -392,12 +397,11 @@ public final class App {
         });
     }
 
-    private void onCrash(WebWindow window, PageLifecycle page, CrashEvent event) {
+    private void onCrash(WebWindow window, CrashEvent event) {
         if (event.reason() == CrashEvent.Reason.UNRESPONSIVE) {
-            return; // it may recover; a close request still gets through (see PageLifecycle)
+            return; // it may recover; a window whose page does not respond to the close question still closes
         }
         LOG.log(System.Logger.Level.ERROR, "The page crashed: " + event.reason() + " (reloading: " + event.reloading() + ")");
-        page.gone();
         unsent.remove(window);
         if (event.reason() == CrashEvent.Reason.WEB_VIEW_LOST) {
             if (window == main) {
@@ -427,9 +431,8 @@ public final class App {
         }
     }
 
-    private void onLoadFailed(WebWindow window, PageLifecycle page, LoadFailure failure) {
+    private void onLoadFailed(WebWindow window, LoadFailure failure) {
         LOG.log(System.Logger.Level.ERROR, "Could not load the page " + failure.url() + ": " + failure.reason() + " (" + failure.detail() + ")");
-        page.gone();
         String text = dev
                 ? "Nothing usable answers at " + DEV_SERVER + ". Run \"npm run dev\" in frontend/."
                 : "The page could not be loaded (" + failure.detail() + "). Reinstall Parsel.";
@@ -450,11 +453,15 @@ public final class App {
     /** The tray menu's Quit: the main page is asked first, and its window comes forward only if it has a question. UI thread. */
     private void requestQuit() {
         WebWindow window = main;
-        if (mainPage.isAsking()) {
-            window.focus();
+        if (quitAsked) {
+            window.focus(); // the page already has the question and is not asked again, so only this brings it into sight
+            return;
         }
-        mainPage.askToClose(unsentElsewhere(window)).thenAccept(quit -> {
-            if (quit) {
+        quitAsked = true;
+        window.askPageToClose().thenAccept(quit -> {
+            quitAsked = false;
+            // Not for a window that was replaced meanwhile: its "yes" only says there was no page left to ask.
+            if (quit && window == main) {
                 app.quit();
             }
         });
@@ -512,19 +519,14 @@ public final class App {
     }
 
     private void addBootScript(WebWindow window) {
-        String script = bootScript(settings.get());
-        window.addInitScript(script);
-        bootScripts.put(window, script);
+        windows.add(window);
+        window.setInitScript(BOOT_SCRIPT, bootScript(settings.get()));
     }
 
     /** A reloaded page must start from what is saved now, not from what was saved when its window was made. */
     private void refreshBootScripts() {
         String script = bootScript(settings.get());
-        bootScripts.forEach((window, last) -> {
-            if (!script.equals(last) && bootScripts.replace(window, last, script)) {
-                window.addInitScript(script); // runs after the earlier ones, so it wins
-            }
-        });
+        windows.forEach(window -> window.setInitScript(BOOT_SCRIPT, script));
     }
 
     /** The RPC of one window: answers its page's calls and pushes events to it. Every window gets its own, so an event goes to that window only. */
@@ -554,42 +556,26 @@ public final class App {
             Handlers.required(draft, "draft");
         }
     }
-    private record CloseAsked(long id, boolean asking) {}
-    private record CloseAnswer(long id, boolean close) {}
     private record Unsent(boolean unsent) {}
 
     /** What every window's page can ask of Java besides mail: info, its own lifecycle, theme, clipboard paste, opening links. */
-    private void registerWindowRpc(WebWindow window, Rpc rpc, PageLifecycle page, AtomicBoolean shown, CompletableFuture<Void> ready) {
+    private void registerWindowRpc(WebWindow window, Rpc rpc, boolean replacement, AtomicBoolean shown, CompletableFuture<Void> ready) {
         rpc.on("app.info", call -> Map.of(
                 "os", System.getProperty("os.name"),
                 "java", System.getProperty("java.version")));
-        // The first thing a page does: it is told whether it replaces an earlier one (after a crash or a reload).
-        rpc.on("window.attach", call -> {
-            boolean reloaded = page.attach();
-            if (reloaded) {
-                unsent.remove(window);
-            }
-            return Map.of("reloaded", reloaded);
-        });
+        // A page that was reloaded or replaced took its unsent message with it. Jolt calls this before the new page's calls.
+        rpc.onPageReplaced(unsent::remove);
+        // The first thing a page does: it is told whether it follows an earlier one (a crash, a reload, a window made again).
+        // Counted here and not in onPageReplaced, which also counts an error page that Retry was clicked on.
+        AtomicBoolean attached = new AtomicBoolean(replacement);
+        rpc.on("window.attach", call -> Map.of("reloaded", attached.getAndSet(true)));
         // The page has its content on screen: now the window can appear without a blank flash. Only the first time: a page
         // reloaded while its window sits in the tray must not bring it out.
         rpc.on("window.ready", call -> {
             if (shown.compareAndSet(false, true)) {
                 OnScreen.show(app, window); // the launcher closes once it hears this
             }
-            page.ready();
             ready.complete(null);
-            return Handlers.OK;
-        });
-        // The replies to window.closeRequested: heard (bring the window forward if the user will be asked), then the decision.
-        rpc.on("window.closeAsked", CloseAsked.class, p -> {
-            if (page.acknowledge(p.id()) && p.asking()) {
-                window.focus();
-            }
-            return Handlers.OK;
-        });
-        rpc.on("window.closeAnswer", CloseAnswer.class, p -> {
-            page.answer(p.id(), p.close());
             return Handlers.OK;
         });
         rpc.on("window.unsent", Unsent.class, p -> {
