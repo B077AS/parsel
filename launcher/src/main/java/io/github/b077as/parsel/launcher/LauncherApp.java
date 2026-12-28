@@ -16,12 +16,21 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * The launcher window: a small frameless Jolt window whose page ({@code launcher.html}) draws a letter that is written while the
- * update downloads, slides into its envelope and is sealed as Parsel starts. Java owns the update ({@link UpdateManager}); the page
+ * The launcher window: a small frameless Jolt window whose page ({@code launcher.html}, design B "Compact card") shows the logo, what
+ * is happening, the version change and a progress bar. Java owns the update ({@link UpdateManager}); the page
  * only draws what it is told. The download also shows on the taskbar button (Windows; best effort on Linux).
+ *
+ * <p>The update check starts the moment the launcher runs, and the window (with its web view) is only created when there is something
+ * to show: an update to download, an error, or an update check that takes longer than {@link #SLOW_CHECK_AFTER} (so a slow network
+ * never leaves the user looking at nothing). With nothing to download, the launcher is a JVM and one request to GitHub: Parsel
+ * opens as if there were no launcher. A window that is created stays hidden until its page says {@code ready}; the page is then sent
+ * the latest state of everything (see {@link #replay()}) and shown. An update waits for that before it downloads, so the user sees it
+ * from 0% (see {@link #onUpdate}).
  *
  * <p>Messages are JSON strings. Java to page: {@code {type:"phase", phase}}, {@code installed}, {@code update}, {@code progress},
  * {@code note}, {@code error}. Page to Java: {@code ready} (the page is in place), {@code retry}, {@code quit}.
@@ -32,25 +41,37 @@ final class LauncherApp implements UpdateManager.Listener {
 
     /** Parsel's own id: the same data folder, and on Wayland the same app id (the compositor groups the two windows). */
     private static final String APP_ID = "com.parsel.app";
-    private static final int WIDTH = 360;
-    private static final int HEIGHT = 340;
-    /** Show the window even if the page never says it is ready, so a broken page cannot leave a hidden process behind. */
-    private static final Duration SHOW_ANYWAY_AFTER = Duration.ofSeconds(6);
+    private static final int WIDTH = 400;
+    private static final int HEIGHT = 140;
+    /** Show "Checking for updates" if the check has not finished by then. */
+    private static final Duration SLOW_CHECK_AFTER = Duration.ofMillis(2500);
+    /** The longest an update waits for the window's page before downloading anyway (a page that never loads must not stop it). */
+    private static final Duration PAGE_WAIT = Duration.ofSeconds(5);
     private static final Gson GSON = new Gson();
 
     private final Application app;
     private final boolean demo;
-    private WebWindow window;
-    private final AtomicBoolean started = new AtomicBoolean();
+    private final Appearance look;
+    /** Null until there is something to show (see {@link #reveal()}). */
+    private volatile WebWindow window;
+    /** What the taskbar button should show; kept while there is no window and applied when it is created. */
+    private volatile TaskbarProgress taskbar = TaskbarProgress.none();
+    /** The window is on screen, or being created (it is only shown for an update, an error or a slow check). */
+    private final AtomicBoolean visible = new AtomicBoolean();
+    /** Counted down when the window's page first says it is ready. */
+    private final CountDownLatch pageReady = new CountDownLatch(1);
+    /** The check is over and Parsel is being started: a slow start is the app's to show, not the launcher's. */
+    private volatile boolean launching;
     /** The latest message of each type, oldest first: enough to draw the same state again on a page that was reloaded. */
     private final Map<String, String> latest = new LinkedHashMap<>();
     /** The last whole percent shown on the taskbar, so a fast download does not call the shell for every chunk. */
     private int taskbarPercent = -1;
     private double lastFraction;
 
-    private LauncherApp(Application app, boolean demo) {
+    private LauncherApp(Application app, boolean demo, Appearance look) {
         this.app = app;
         this.demo = demo;
+        this.look = look;
     }
 
     static void run(boolean demo) {
@@ -61,9 +82,9 @@ final class LauncherApp implements UpdateManager.Listener {
         // The launcher's own web view data sits in a folder of its own, so it never shares a WebView2 profile with a running Parsel.
         AppOptions options = AppOptions.of(APP_ID).withQuietNativeLogs(true).withDataDirectory(parselData.resolve("launcher"));
         Application app = Application.create(options);
-        LauncherApp launcher = new LauncherApp(app, demo);
+        LauncherApp launcher = new LauncherApp(app, demo, look);
         try {
-            app.run(() -> launcher.open(look));
+            app.run(launcher::start);
         } finally {
             app.close();
         }
@@ -71,7 +92,23 @@ final class LauncherApp implements UpdateManager.Listener {
         System.exit(0);
     }
 
-    private void open(Appearance look) {
+    /** UI thread. Starts the update at once; the window waits until there is something to show. */
+    private void start() {
+        startFlow();
+        Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(SLOW_CHECK_AFTER);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (!launching) {
+                reveal();
+            }
+        });
+    }
+
+    /** UI thread. Creates the window, hidden: it is shown when its page says {@code ready} (see {@link #fromPage}). */
+    private void createWindow() {
         WindowOptions options = WindowOptions.defaults()
                 .withTitle("Parsel")
                 .withSize(WIDTH, HEIGHT)
@@ -82,7 +119,7 @@ final class LauncherApp implements UpdateManager.Listener {
                 .withIcon(readResource("/icon.ico"))
                 .withTitleBarScheme("dark".equals(look.scheme()) ? ColorScheme.DARK : ColorScheme.LIGHT)
                 .withBackgroundColor(look.background());
-        window = app.createWindow(options);
+        WebWindow created = app.createWindow(options);
 
         String[] accent = look.accentColours();
         Map<String, Object> boot = new LinkedHashMap<>();
@@ -91,26 +128,17 @@ final class LauncherApp implements UpdateManager.Listener {
         boot.put("accentDark", accent[1]);
         boot.put("onAccent", accent[2]);
         boot.put("onAccentDark", accent[3]);
-        window.addInitScript("window.__LAUNCHER__ = " + GSON.toJson(boot) + ";");
-        window.onMessage(this::fromPage);
+        created.addInitScript("window.__LAUNCHER__ = " + GSON.toJson(boot) + ";");
+        created.onMessage(this::fromPage);
         // A page that crashes is loaded again and told where things stand (see ready); the update itself never stops.
-        window.setReloadOnCrash(true);
-        window.onCrash(event -> LOG.log(System.Logger.Level.WARNING, "The page crashed: " + event.reason() + " (reloading: " + event.reloading() + ")"));
-        window.onLoadFailed(failure -> {
-            LOG.log(System.Logger.Level.ERROR, "The page failed to load: " + failure);
-            window.show();
-            startFlowOnce(); // Parsel must start even with nothing to show
-        });
-        window.loadHtml(new String(readResource("/launcher.html"), StandardCharsets.UTF_8));
-
-        Thread.ofVirtual().start(() -> {
-            try {
-                Thread.sleep(SHOW_ANYWAY_AFTER);
-            } catch (InterruptedException e) {
-                return;
-            }
-            window.show();
-        });
+        created.setReloadOnCrash(true);
+        created.onCrash(event -> LOG.log(System.Logger.Level.WARNING, "The page crashed: " + event.reason() + " (reloading: " + event.reloading() + ")"));
+        // The update goes on without a page (it waits at most PAGE_WAIT); the window then stays hidden.
+        created.onLoadFailed(failure -> LOG.log(System.Logger.Level.ERROR, "The page failed to load: " + failure));
+        // Set before the page loads: its "ready" can arrive while loadHtml is still running (fromPage needs the window to show it).
+        window = created;
+        created.setTaskbarProgress(taskbar); // what the flow reported while there was no window
+        created.loadHtml(new String(readResource("/launcher.html"), StandardCharsets.UTF_8));
     }
 
     // ------------------------------------------------------------------------------------ page to Java
@@ -119,10 +147,13 @@ final class LauncherApp implements UpdateManager.Listener {
         switch (message) {
             case "ready" -> {
                 LOG.log(System.Logger.Level.DEBUG, "Page ready " + (System.currentTimeMillis() - Boot.STARTED) + " ms after the JVM started");
-                window.show();
-                if (!startFlowOnce()) {
-                    replay();
+                // The page (new, or loaded again after a crash) is told where things stand, then shown.
+                replay();
+                WebWindow w = window;
+                if (w != null) {
+                    w.show();
                 }
+                pageReady.countDown();
             }
             case "retry" -> startFlow();
             case "quit" -> app.dispatch(app::quit);
@@ -130,18 +161,9 @@ final class LauncherApp implements UpdateManager.Listener {
         }
     }
 
-    /** Starts the update unless it already was; false when it was, which means the page has been loaded again. */
-    private boolean startFlowOnce() {
-        if (!started.compareAndSet(false, true)) {
-            return false;
-        }
-        startFlow();
-        return true;
-    }
-
     private void startFlow() {
         taskbarPercent = -1;
-        window.setTaskbarProgress(TaskbarProgress.none());
+        setTaskbar(TaskbarProgress.none());
         UpdateManager manager = new UpdateManager(this);
         Thread.ofVirtual().name("update-flow").start(demo ? manager::runDemo : manager::run);
     }
@@ -155,10 +177,15 @@ final class LauncherApp implements UpdateManager.Listener {
 
     @Override
     public void onPhase(Phase phase) {
+        if (phase == Phase.STARTING) {
+            launching = true;
+        } else if (phase == Phase.CHECKING) {
+            launching = false;
+        }
         switch (phase) {
-            case DOWNLOADING -> window.setTaskbarProgress(TaskbarProgress.normal(0));
-            case INSTALLING -> window.setTaskbarProgress(TaskbarProgress.indeterminate());
-            default -> window.setTaskbarProgress(TaskbarProgress.none());
+            case DOWNLOADING -> setTaskbar(TaskbarProgress.normal(0));
+            case INSTALLING -> setTaskbar(TaskbarProgress.indeterminate());
+            default -> setTaskbar(TaskbarProgress.none());
         }
         send("phase", Map.of("phase", phase.name().toLowerCase(java.util.Locale.ROOT)));
     }
@@ -166,6 +193,15 @@ final class LauncherApp implements UpdateManager.Listener {
     @Override
     public void onUpdate(String current, String latest, long bytes) {
         send("update", Map.of("current", current, "latest", latest, "bytes", bytes));
+        reveal();
+        // Called on the update thread just before the download: hold it until the window is on screen, so the user sees it from 0%.
+        try {
+            if (!pageReady.await(PAGE_WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
+                LOG.log(System.Logger.Level.WARNING, "The launcher page was not ready after " + PAGE_WAIT.toMillis() + " ms; downloading anyway");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Override
@@ -174,7 +210,7 @@ final class LauncherApp implements UpdateManager.Listener {
         int percent = (int) (lastFraction * 100);
         if (percent != taskbarPercent) {
             taskbarPercent = percent;
-            window.setTaskbarProgress(TaskbarProgress.normal(lastFraction));
+            setTaskbar(TaskbarProgress.normal(lastFraction));
         }
         send("progress", Map.of("received", received, "total", total));
     }
@@ -186,8 +222,29 @@ final class LauncherApp implements UpdateManager.Listener {
 
     @Override
     public void onError(String message) {
-        window.setTaskbarProgress(TaskbarProgress.error(Math.max(lastFraction, 0.05)));
+        reveal();
+        setTaskbar(TaskbarProgress.error(Math.max(lastFraction, 0.05)));
         send("error", Map.of("message", message));
+    }
+
+    @Override
+    public boolean isVisible() {
+        return visible.get();
+    }
+
+    /** Puts the window on screen, creating it first; any thread. */
+    private void reveal() {
+        if (visible.compareAndSet(false, true)) {
+            app.dispatch(this::createWindow);
+        }
+    }
+
+    private void setTaskbar(TaskbarProgress progress) {
+        taskbar = progress;
+        WebWindow w = window;
+        if (w != null) {
+            w.setTaskbarProgress(progress);
+        }
     }
 
     @Override
@@ -201,11 +258,18 @@ final class LauncherApp implements UpdateManager.Listener {
         String message = o.toString();
         latest.remove(type);
         latest.put(type, message);
-        window.postMessage(message);
+        WebWindow w = window;
+        if (w != null) {
+            w.postMessage(message);
+        }
+        // with no window yet, the page gets it from replay() once it is ready
     }
 
     private synchronized void replay() {
-        latest.values().forEach(window::postMessage);
+        WebWindow w = window;
+        if (w != null) {
+            latest.values().forEach(w::postMessage);
+        }
     }
 
     private static byte[] readResource(String name) {

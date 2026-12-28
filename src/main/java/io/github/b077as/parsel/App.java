@@ -119,6 +119,8 @@ public final class App {
     private AtomicBoolean mainShown; // UI thread only
     private int newWindows; // UI thread only
     private boolean trayAvailable;
+    /** The mail screen comes up directly: there is an account and no vault to unlock first, so the skeleton matches. */
+    private boolean opensOnMail;
     private TrayController tray;
     private SyncService sync;
     /** What a window's page can ask of the mail layer. */
@@ -145,7 +147,9 @@ public final class App {
         Thread.ofVirtual().start(AppsFeatures::syncVersion);
 
         // GTK's file chooser prints harmless "GFileInfo created without standard::size" warnings on Linux; hide just those.
-        AppOptions appOptions = AppOptions.of(APP_ID).withQuietNativeLogs(true);
+        // Refusing injected code keeps DLLs other programs inject (audio effects, overlays) out of the process (Windows; no-op elsewhere).
+        // Every process sharing the web view data folder must use the same setting: only this one does (the launcher has its own).
+        AppOptions appOptions = AppOptions.of(APP_ID).withQuietNativeLogs(true).withRefuseInjectedCode(true);
         // -Dparsel.data=<folder> keeps everything (settings, mail, vault, web view data) apart from the real profile: for tests and trying things out.
         String dataOverride = System.getProperty("parsel.data", "");
         if (!dataOverride.isBlank()) {
@@ -182,7 +186,8 @@ public final class App {
 
     // ------------------------------------------------------------------------------------ services
 
-    private static BiConsumer<Rpc, WebWindow> demoMail() {
+    private BiConsumer<Rpc, WebWindow> demoMail() {
+        opensOnMail = true;
         MailService fake = new FakeMailService();
         return (rpc, window) -> Handlers.register(rpc, fake, null, null, null, null, null);
     }
@@ -196,6 +201,7 @@ public final class App {
         CredentialBroker credentials = Boolean.getBoolean("parsel.vault")
                 ? CredentialBroker.vaultOnly(vaultFile)
                 : CredentialBroker.open(APP_ID, vaultFile);
+        opensOnMail = !credentials.usesVault() && !store.accountRows().isEmpty();
         sync = new SyncService(store, credentials,
                 status -> emitToMain("sync.state", status),
                 accountId -> emitToMain("mail.changed", Map.of("account", accountId)));
@@ -245,7 +251,15 @@ public final class App {
                 .withDevTools(dev)
                 .withSecurity(security(dev))
                 .withVisible(false), saved);
+        // The window appears at once with the screen's outline drawn by the OS; window.ready puts the page in its place. Not for a
+        // window that is to stay hidden in the tray: a placeholder would put it on screen.
+        if (opensOnMail && !hidden) {
+            options = options.withPlaceholder(Skeleton.of(saved, SHOW_ANYWAY_AFTER));
+        }
         WebWindow window = app.createWindow(options);
+        if (window.isShowingPlaceholder()) {
+            OnScreen.announce(app); // the launcher hands over to the skeleton instead of waiting for the page
+        }
         AtomicBoolean shown = new AtomicBoolean(hidden);
         showAnywayLater(window, shown);
         addBootScript(window);

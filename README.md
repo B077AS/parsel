@@ -117,10 +117,7 @@ mvn compile exec:exec "-Dparsel.demo=true"            # or try it with invented 
 `target/jpack/image/<platform>` (built with [jpack](https://github.com/B077AS/jpack)). Publishing a release on GitHub builds the
 installer and the AppImage for you.
 
-<h2>
-  <a href="https://github.com/B077AS/jolt"><img src="https://raw.githubusercontent.com/B077AS/jolt/master/.github/icon.png" alt="Jolt" width="40" align="absmiddle"></a>
-  Built on Jolt
-</h2>
+## Built on Jolt
 
 Parsel is a showcase for **[Jolt](https://github.com/B077AS/jolt)**, a framework for desktop apps with web UIs, in plain Java.
 It is made by the same author, and the two grew up together.

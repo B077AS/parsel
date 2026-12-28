@@ -20,11 +20,19 @@ public final class OnScreen {
     private OnScreen() {}
 
     public static void show(Application app, WebWindow window) {
-        window.show(); // harmless if the window is already showing
+        window.show(); // harmless if the window is already showing; replaces its placeholder with the page
+        announce(app);
+    }
+
+    /**
+     * Tells the stub that the window is on screen without showing it: for a window that already shows its placeholder (Jolt draws it
+     * the moment the window is created), so the launcher hands over to the skeleton instead of waiting for the page. UI thread.
+     */
+    public static void announce(Application app) {
         if (!Jpack.isAvailable() || !SAID.compareAndSet(false, true)) {
             return;
         }
-        // Queued on the UI thread after show(), so the window is visible before the launcher hears of it and closes.
+        // Queued on the UI thread after show() (or the window's creation), so it is painted before the launcher hears of it and closes.
         app.dispatch(() -> Thread.ofVirtual().name("jpack-shown").start(OnScreen::tellTheStub));
     }
 

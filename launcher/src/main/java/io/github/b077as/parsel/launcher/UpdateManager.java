@@ -34,10 +34,10 @@ public class UpdateManager {
     /** The launch entry of Parsel in {@code jpack.json} (the plugin names it "app"). */
     private static final String APP_ENTRY = "app";
 
-    /** The letter slides into the envelope while "Installing" is shown (the page needs about 0.9 s). */
-    private static final long INSTALLING_MS = 1000;
-    /** The shortest time "Starting Parsel" stays on screen: letter in (0.9 s, when there was no update), flap and seal (0.9 s), a beat. */
-    private static final long SEAL_MS = 2000;
+    /** How long "Installing update" stays on screen, so it can be read. */
+    private static final long INSTALLING_MS = 700;
+    /** The shortest time "Starting Parsel" stays on screen: the full bar, a beat to read it. */
+    private static final long SEAL_MS = 900;
 
     /** How long the launcher waits for Parsel to say its window is up before closing anyway. */
     private static final long SHOWN_TIMEOUT_SECONDS = 60;
@@ -48,7 +48,10 @@ public class UpdateManager {
 
         void onPhase(Phase phase);
 
-        /** A newer release exists: the installed version, the new one and the size of what will be downloaded. */
+        /**
+         * A newer release exists: the installed version, the new one and the size of what will be downloaded. The download starts when
+         * this returns, so it may block until the update can be shown.
+         */
         void onUpdate(String current, String latest, long bytes);
 
         /** Download progress in bytes. */
@@ -62,6 +65,11 @@ public class UpdateManager {
 
         /** Parsel is on screen, or will start once the launcher has exited; the launcher should close now. */
         void onLaunched();
+
+        /** Whether the launcher window is on screen: a hidden one does not wait for its animation before closing. */
+        default boolean isVisible() {
+            return true;
+        }
     }
 
     private final Listener listener;
@@ -84,7 +92,7 @@ public class UpdateManager {
             try {
                 listener.onInstalled(jpack.appVersion());
                 listener.onPhase(Phase.CHECKING);
-                pause(450); // let the first frame land
+                // no pause here: with no update the window is never shown, and Parsel should open as fast as possible
                 if (jpack.canUpdate()) {
                     UpdateCheck update = jpack.check().get(30, TimeUnit.SECONDS);
                     LOG.log(System.Logger.Level.INFO, "Installed {0}, latest {1} (available={2}, {3} bytes to download)",
@@ -130,15 +138,17 @@ public class UpdateManager {
 
     /**
      * Starts Parsel. With nothing to swap in, it starts now and the launcher closes once Parsel's window is up. With an update
-     * downloaded, it starts after this process has exited (the files are swapped first): the sealed envelope is the last thing on
+     * downloaded, it starts after this process has exited (the files are swapped first): the completed logo is the last thing on
      * screen, and a short gap before Parsel appears cannot be avoided.
      */
     private void handOver(Jpack jpack) throws Exception {
         listener.onPhase(Phase.STARTING);
         long since = System.nanoTime();
-        OptionalLong parsel = jpack.startNow(APP_ENTRY).get(30, TimeUnit.SECONDS);
-        if (parsel.isEmpty()) {
-            pause(SEAL_MS);
+        OptionalLong app = jpack.startNow(APP_ENTRY).get(30, TimeUnit.SECONDS);
+        if (app.isEmpty()) {
+            if (listener.isVisible()) {
+                pause(SEAL_MS);
+            }
             listener.onLaunched();
             return;
         }
@@ -151,8 +161,10 @@ public class UpdateManager {
         } catch (TimeoutException e) {
             LOG.log(System.Logger.Level.WARNING, "Parsel did not say it was on screen within " + SHOWN_TIMEOUT_SECONDS + " s; closing anyway");
         }
-        // Let the flap seal the envelope if Parsel was quicker than the animation.
-        pause(Math.max(0, SEAL_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)));
+        // Let the logo complete if Parsel was quicker than the animation.
+        if (listener.isVisible()) {
+            pause(Math.max(0, SEAL_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)));
+        }
         listener.onLaunched();
     }
 
@@ -165,7 +177,7 @@ public class UpdateManager {
         if (e instanceof TimeoutException) {
             return "The update server isn't answering. Try again.";
         }
-        return "The update stopped. Check your connection and try again.";
+        return "Check your connection and try again.";
     }
 
     // -- Demo flow -----------------------------------------------------------------------------
@@ -185,7 +197,7 @@ public class UpdateManager {
             listener.onPhase(Phase.DOWNLOADING);
             for (int i = 0; i <= 100; i++) {
                 if (scenario.equals("error") && i == 37) {
-                    listener.onError("The update stopped. Check your connection and try again.");
+                    listener.onError("Check your connection and try again.");
                     return;
                 }
                 listener.onProgress(total * i / 100, total);
